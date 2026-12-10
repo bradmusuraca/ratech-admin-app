@@ -138,3 +138,16 @@ create table if not exists sage_commands (
 );
 
 alter table sage_commands enable row level security;
+
+-- ShipStation SKU -> Sage item_id aliases: marketplace listings sometimes
+-- carry SKUs that don't exist in Sage (typos like a doubled suffix, or the
+-- ATV/AX prefix swapped). The app rewrites incoming SKUs through this table
+-- and queue_orders blocks sends whose items still aren't known.
+create table if not exists item_aliases (
+    alias          text primary key,
+    item_id        text not null,
+    note           text,
+    created_at     timestamptz not null default now()
+);
+
+alter table item_aliases enable row level security;

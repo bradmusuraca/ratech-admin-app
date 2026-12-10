@@ -20,6 +20,7 @@ OPEN_TABLE = 'open_orders'
 DOCS_TABLE = 'order_docs'
 PROFILES_TABLE = 'fedex_profiles'
 ITEMS_TABLE = 'items'
+ALIASES_TABLE = 'item_aliases'
 CONTROL_TABLE = 'bridge_control'
 
 
@@ -57,6 +58,7 @@ def _order_key(tx):
 def transactions_from_sage_df(sage_df):
     """Group the SO.CSV-shaped dataframe into per-transaction payloads.
     A new transaction starts each time SO/Proposal Distribution resets to 1."""
+    aliases = get_item_aliases()
     txs = []
     cur = None
     for _, r in sage_df.iterrows():
@@ -82,7 +84,8 @@ def transactions_from_sage_df(sage_df):
             }
             txs.append(cur)
         cur['lines'].append({
-            'item_id': str(r['Item ID']),
+            'item_id': aliases.get(str(r['Item ID']).strip().upper(),
+                                   str(r['Item ID'])),
             'description': str(r['Description']),
             'quantity': r['Quantity'],
             'unit_price': r['Unit Price'],
@@ -93,10 +96,32 @@ def transactions_from_sage_df(sage_df):
     return txs
 
 
+def unknown_item_ids(sage_df):
+    """Sage item IDs in the df that exist in neither the items table nor
+    item_aliases — every one of these would error on the bridge. Empty list
+    when the items table isn't synced yet (nothing to validate against)."""
+    known = get_item_descriptions()
+    if not known:
+        return []
+    aliases = get_item_aliases()
+    unknown = set()
+    for v in sage_df['Item ID']:
+        item = str(v).strip()
+        if item and item.upper() not in known and item.upper() not in aliases:
+            unknown.add(item)
+    return sorted(unknown)
+
+
 def queue_orders(sage_df):
     """Insert each Sage transaction as a pending queue row.
     Returns (inserted, skipped) order_key lists — skipped rows already
-    exist (idempotent re-push)."""
+    exist (idempotent re-push). Raises ValueError when a line item isn't a
+    known Sage item (bridge would fail the whole order on it)."""
+    unknown = unknown_item_ids(sage_df)
+    if unknown:
+        raise ValueError(
+            'not a known Sage item — fix the SKU or add an item_aliases row: '
+            + ', '.join(unknown))
     txs = transactions_from_sage_df(sage_df)
     rows = []
     for tx in txs:
@@ -373,6 +398,21 @@ def get_item_descriptions():
         return {}
     return {str(r['item_id']).strip().upper(): str(r.get('description') or '')
             for r in resp.json() if r.get('item_id')}
+
+
+def get_item_aliases():
+    """ShipStation SKU -> Sage item_id aliases (marketplace SKUs sometimes
+    don't match Sage item IDs). Returns {ALIAS_UPPER: item_id}; empty when
+    unconfigured or the table hasn't been created yet."""
+    if not is_configured():
+        return {}
+    resp = requests.get(
+        _url(ALIASES_TABLE, select='alias,item_id'),
+        headers=_headers(), timeout=30)
+    if resp.status_code >= 400:
+        return {}
+    return {str(r['alias']).strip().upper(): str(r['item_id']).strip()
+            for r in resp.json() if r.get('alias')}
 
 
 def get_order_doc(order_key):

@@ -33,6 +33,7 @@ from sage_queue import (is_configured as sage_queue_configured,
                         store_order_docs, get_order_doc,
                         get_fedex_profile, save_fedex_profile,
                         delete_fedex_profile, get_item_descriptions,
+                        get_item_aliases,
                         queue_po_lookup, get_queue_job,
                         get_bridge_control, set_bridge_paused)
 from fedex import (is_configured as fedex_configured,
@@ -597,6 +598,7 @@ def parse_shipstation_csv(raw_bytes):
                       dtype=str).fillna('')
     order_col = 'Order #' if 'Order #' in src.columns else src.columns[0]
     order_counts = src[order_col].astype(str).str.strip().value_counts()
+    item_aliases = get_item_aliases()
     rows = []
     for _, r in src.iterrows():
         order_num = str(r.get(order_col, '')).strip()
@@ -614,6 +616,7 @@ def parse_shipstation_csv(raw_bytes):
         item_sku = str(r.get('Item SKU', '')).strip()
         if channel == 'Amazon':
             item_sku = re.sub(r'^AM', 'ATV', item_sku)
+        item_sku = item_aliases.get(item_sku.upper(), item_sku)
         # Column H (Order Total) is the line amount; derive unit price so
         # Quantity x Unit Price = Total stays consistent
         unit_price = ''
@@ -693,6 +696,7 @@ def build_shipstation_order_invoice(order, doc_key, store_map=None):
         ' '.join(p for p in [ship_to.get('city'), ship_to.get('state'),
                              ship_to.get('postalCode')] if p),
     ] if x)
+    item_aliases = get_item_aliases()
     rows = []
     for it in (order.get('items') or []):
         qty = it.get('quantity') or 0
@@ -708,6 +712,7 @@ def build_shipstation_order_invoice(order, doc_key, store_map=None):
         sku = str(it.get('sku') or '').strip()
         if channel == 'Amazon':
             sku = re.sub(r'^AM', 'ATV', sku)
+        sku = item_aliases.get(sku.upper(), sku)
         rows.append({
             'Purchase Order Number': num,
             'Date of Order': _fmt_ss_date(order.get('orderDate')),
