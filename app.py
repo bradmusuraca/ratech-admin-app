@@ -85,7 +85,7 @@ st.markdown("""
         border-radius: 10px;
         padding: 0.6rem 1rem;
     }
-    /* Yellow-tint order cards flagged as multi-item (key="ocm_*") */
+    /* Yellow-tint order cards flagged as multi-item or shared-address (key="ocm_*") */
     div[class*="st-key-ocm_"] {
         background-color: #FFF3B0 !important;
         border-color: #E8C800 !important;
@@ -379,6 +379,12 @@ def resolve_vendor(inv):
         vendor_col = vendor_col.iloc[:, 0]
     vend = [v for v in vendor_col.dropna().astype(str).unique() if v.strip()]
     if vend and all(v in cust_numbers for v in vend):
+        return
+    if inv.get('ship_info'):
+        # ShipStation/channel orders: the customer is determined by the
+        # sales channel, never the order content. The order JSON embeds
+        # item names like 'Ford Racing ...' that false-match customer
+        # aliases when guessing from raw text.
         return
     gc = guess_customer(inv.get('extracted_text') or '',
                         f"{inv.get('name', '')}\n{(inv.get('email') or {}).get('sender', '')}")
@@ -1877,10 +1883,12 @@ if page == "Order Processing":
                     st.error(f"ShipStation fetch failed: {e}")
 
         _addr_counts = {}
+        _addr_nums = {}
         for _o in st.session_state.ss_orders:
             _k = _addr_key(_o)
             if _k:
                 _addr_counts[_k] = _addr_counts.get(_k, 0) + 1
+                _addr_nums.setdefault(_k, []).append(str(_o.get('orderNumber') or ''))
 
         _sa1, _sa2, _ = st.columns([1, 1, 6])
         with _sa1:
@@ -1911,9 +1919,11 @@ if page == "Order Processing":
             _units = sum(float(it.get('quantity') or 0)
                          for it in (order.get('items') or []))
             _multi = n_items > 1 or _units > 1
+            _ak2 = _addr_key(order)
+            _shared = bool(_ak2) and _addr_counts.get(_ak2, 0) > 1
             try:
                 oc = st.container(
-                    border=True, key=("ocm_" if _multi else "occ_") + oid)
+                    border=True, key=("ocm_" if (_multi or _shared) else "occ_") + oid)
             except TypeError:
                 try:
                     oc = st.container(border=True)
@@ -1924,12 +1934,14 @@ if page == "Order Processing":
                 with oc_cols[0]:
                     st.write(f"**{order.get('orderNumber', '(no number)')}** — "
                              f"{ss_order_channel(order, st.session_state.ss_store_map)}")
-                    _shared = _addr_counts.get(_addr_key(order), 0) > 1
+                    _sibs = [n for n in _addr_nums.get(_ak2, [])
+                             if n != str(order.get('orderNumber') or '')]
                     st.caption(
                         f"{(order.get('shipTo') or {}).get('name', '')} • "
                         f"{_fmt_ss_date(order.get('orderDate'))} • "
                         f"{order.get('orderStatus', '')} • {n_items} item(s)"
-                        + (" • 🔗 shares address" if _shared else "")
+                        + (f" • 🔗 **same address as {' + '.join(_sibs)} — keep in one batch**"
+                           if _shared else "")
                         + (" • ⚠️ **multi-item — edit box dims**" if _multi else ""))
                 with oc_cols[1]:
                     if _ldinv is None and st.button(

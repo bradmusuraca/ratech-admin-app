@@ -72,6 +72,8 @@ Streamlit order-management app (Streamlit Cloud: `ratech-app.streamlit.app`, rep
 ### Customer data quality
 - Vendor numbers come from OUR customer list, never the order doc (DTS printed our phone number in their Account field). Match-on-"their code for us" columns rot into false positives — don't match on data nobody maintains.
 - Part-number prefixes matter: Amazon SKUs arrive as `AM…`, Ratech items are `ATV…` — rewrite on the item, not the order number. `CR 13988`-style numbers are the vendor's internal code, not the customer's part number.
+- **Never customer-guess from ShipStation order content** — the order JSON embeds item names containing customer-alias phrases ("Ford Racing" is Ford's parts brand AND customer 123's alias; retail orders false-matched 123). `resolve_vendor` skips guessing when `inv['ship_info']` is set (2026-12-12). Channel determines the customer for marketplace orders.
+- **Same-address combining already exists in the batch label flow** ("Combine same-address orders" checkbox, default on — one label on the primary + `ss_mark_as_shipped` siblings). It only works within ONE batch — processing siblings in separate batches (or per-card labels) defeats it. Yellow `ocm_*` cards now flag shared-address orders too (not just multi-item), captioned "same address as X — keep in one batch".
 
 ### Intuit Developer ToS (rewritten 2026-11-12 — applies to QuickBooks-integrated builds)
 Consolidated ToS replaces old ToS+Exhibits. Enforceable immediately for new dev accounts; **2026-12-12 for existing devs**. Governs **QuickBooks Online APIs only** — QB Desktop (Web Connector/QBSDK) is under different terms. Constraints to build to:
