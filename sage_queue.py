@@ -388,16 +388,26 @@ def delete_fedex_profile(customer_id):
 def get_item_descriptions():
     """Ratech (Sage) item descriptions synced by the bridge.
     Returns {ITEM_ID_UPPER: description}; empty when unconfigured or the
-    table hasn't been created/synced yet."""
+    table hasn't been created/synced yet. Paginates — PostgREST caps a
+    plain GET at 1000 rows and the table holds 2200+."""
     if not is_configured():
         return {}
-    resp = requests.get(
-        _url(ITEMS_TABLE, select='item_id,description'),
-        headers=_headers(), timeout=30)
-    if resp.status_code >= 400:
-        return {}
-    return {str(r['item_id']).strip().upper(): str(r.get('description') or '')
-            for r in resp.json() if r.get('item_id')}
+    out = {}
+    offset = 0
+    while True:
+        resp = requests.get(
+            _url(ITEMS_TABLE, select='item_id,description',
+                 limit='1000', offset=str(offset)),
+            headers=_headers(), timeout=30)
+        if resp.status_code >= 400:
+            return {}
+        rows = resp.json()
+        for r in rows:
+            if r.get('item_id'):
+                out[str(r['item_id']).strip().upper()] = str(r.get('description') or '')
+        if len(rows) < 1000:
+            return out
+        offset += 1000
 
 
 def get_item_aliases():
