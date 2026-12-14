@@ -645,9 +645,6 @@ function New-SalesInvoice($company, [string]$soNo, $packLines, $freight, $freigh
     if (-not $hit) { throw "Sales order '$soNo' not found (already invoiced or deleted)" }
     $so = $company.Factories.SalesOrderFactory.Load($hit.Key)
 
-    $want = @{}
-    foreach ($l in $packLines) { $want["$($l.item_id)".Trim().ToUpper()] = [decimal]$l.quantity }
-
     $inv = $company.Factories.SalesInvoiceFactory.Create()
     $inv.CustomerReference = $so.CustomerReference
     $inv.CustomerPurchaseOrderNumber = $so.CustomerPurchaseOrderNumber
@@ -668,6 +665,16 @@ function New-SalesInvoice($company, [string]$soNo, $packLines, $freight, $freigh
         $inv.ShipToAddress.Address.Country = $so.ShipToAddress.Address.Country
     } catch { }
 
+    # Aggregate packed qtys per item: the same item can appear on several SO
+    # lines (two buyers in one consolidated batch ordering the same kit), and
+    # a flat last-wins map mis-ships them when the line quantities differ.
+    $wantSum = @{}
+    foreach ($l in $packLines) {
+        $k = "$($l.item_id)".Trim().ToUpper()
+        if (-not $wantSum.ContainsKey($k)) { $wantSum[$k] = [decimal]0 }
+        $wantSum[$k] += [decimal]$l.quantity
+    }
+
     $shipped = 0
     $seen = @()
     $map = Get-ItemKeyMap $company
@@ -675,18 +682,28 @@ function New-SalesInvoice($company, [string]$soNo, $packLines, $freight, $freigh
         $iid = Get-LineItemId $soLn $company $map
         $seen += $iid
         $qty = $null
-        foreach ($k in $want.Keys) {
+        $hitKey = $null
+        foreach ($k in $wantSum.Keys) {
             if ($iid.Trim().ToUpper() -match [regex]::Escape($k) -or $k -match [regex]::Escape($iid.Trim().ToUpper())) {
-                $qty = $want[$k]
+                $qty = $wantSum[$k]
+                $hitKey = $k
             }
         }
         if ($null -eq $qty -or $qty -le 0) { continue }
+        # Distribute the item's remaining packed qty across its SO lines in
+        # order, never shipping more than the line itself holds.
+        $shipQty = [decimal]$qty
+        try {
+            $lineQty = [decimal]$soLn.Quantity
+            if ($lineQty -gt 0 -and $shipQty -gt $lineQty) { $shipQty = $lineQty }
+        } catch { }
+        $wantSum[$hitKey] = $qty - $shipQty
         $invLn = $inv.AddSalesOrderLine($soLn)
-        $invLn.Quantity = [decimal]$qty
-        $invLn.Amount = [decimal]$qty * [decimal]$invLn.UnitPrice
+        $invLn.Quantity = [decimal]$shipQty
+        $invLn.Amount = [decimal]$shipQty * [decimal]$invLn.UnitPrice
         $shipped++
     }
-    if (-not $shipped) { throw "No invoice lines matched the packed items (SO lines: $($seen -join ', '); wanted: $($want.Keys -join ', '))" }
+    if (-not $shipped) { throw "No invoice lines matched the packed items (SO lines: $($seen -join ', '); wanted: $($wantSum.Keys -join ', '))" }
     # Auto-number the invoice. The method name varies between API builds,
     # so try the known name then reflection-scan for anything like
     # *Invoice*Number* on the ReferenceNumber service.
