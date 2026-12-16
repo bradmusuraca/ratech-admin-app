@@ -51,3 +51,4 @@ Thumbs.db
 # Google Cloud credentials
 credentials.json
 service-account.json
+.devin/config.local.json

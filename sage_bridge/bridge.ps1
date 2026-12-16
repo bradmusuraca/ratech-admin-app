@@ -742,23 +742,54 @@ function Update-SalesOrder($company, [string]$soNo, $lines) {
     $hit = (Get-SoList $company) | Where-Object { "$($_.ReferenceNumber)" -eq $soNo } | Select-Object -First 1
     if (-not $hit) { throw "Sales order '$soNo' not found" }
     $so = $company.Factories.SalesOrderFactory.Load($hit.Key)
+    # Probe-verified 2026-12-15/16 (qty_probe*.ps1 on the Sage PC):
+    #  - Save() rejects qty/Amount disagreement, so changed lines need Amount recalculated
+    #  - zero-qty lines can never save - MarkForDeletion is the only way (deletion itself
+    #    works fine, proven on production SO 57425)
+    #  - rewriting same-value quantities on UNCHANGED lines is what trips the
+    #    "quantity needs to be calculated" validation - skip lines that aren't changing
+    #  - materialize the line collection BEFORE mutating: MarkForDeletion during a live
+    #    enumeration makes the iterator skip following lines
+    #  - null quantity in the payload = blank packer cell = 0 per the app's fillna(0) logic
     $want = @{}
-    foreach ($l in $lines) { $want["$($l.item_id)"] = [decimal]$l.quantity }
+    foreach ($l in $lines) { $want["$($l.item_id)"] = $l.quantity }
     $seen = @()
     $matched = 0
+    $changed = 0
     $map = Get-ItemKeyMap $company
-    foreach ($ln in $so.SalesOrderLines) {
+    $todo = @()
+    foreach ($ln in @($so.SalesOrderLines)) {
         $iid = Get-LineItemId $ln $company $map
         $seen += $iid
         foreach ($k in $want.Keys) {
             if ($iid -match [regex]::Escape($k) -or $k -match [regex]::Escape($iid)) {
-                $ln.Quantity = $want[$k]
+                $qty = [decimal]0
+                if ($null -ne $want[$k] -and "$($want[$k])" -ne '') { $qty = [decimal]$want[$k] }
                 $matched++
+                $cur = [decimal]$ln.Quantity
+                if ($qty -eq $cur) {
+                    Write-Host "  [qty] $soNo $iid already $qty - untouched"
+                } else {
+                    $todo += @{ line = $ln; item = $iid; qty = $qty }
+                }
             }
         }
     }
-    $so.Save()
+    foreach ($t in $todo) {
+        $ln = $t.line
+        if ($t.qty -le 0) {
+            $ln.MarkForDeletion() | Out-Null
+            Write-Host "  [qty] $soNo $($t.item) -> 0 (line marked for deletion)"
+        } else {
+            $ln.Quantity = $t.qty
+            $ln.Amount = $t.qty * [decimal]$ln.UnitPrice
+            Write-Host "  [qty] $soNo $($t.item) -> $($t.qty)"
+        }
+        $changed++
+    }
     if (-not $matched) { return "no SO lines matched (SO lines: $($seen -join ', '); wanted: $($want.Keys -join ', '))" }
+    if ($changed) { $so.Save() }
+    else { Write-Host "  [qty] $soNo nothing to change - skipping save" }
     return $null
 }
 
