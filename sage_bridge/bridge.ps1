@@ -636,6 +636,77 @@ function Close-MissingOrders($company) {
     }
 }
 
+# Sync per-line shipped quantities from Sage into open_orders, and complete
+# rows whose SO has closed. Multi-invoice backorder lifecycle: partial
+# invoices leave the SO open with QuantityShipped < Quantity per line; the
+# row stays open in the app until Sage closes the order. SmartPosting posts
+# invoices asynchronously, so this runs every sweep and converges whenever
+# posting catches up - never trust the just-saved invoice's state.
+function Sync-ShippedQuantities($company) {
+    $uri = "$SUPABASE_URL/rest/v1/open_orders`?status=in.(open,short,partial)&sage_order_no=not.is.null&select=order_key,sage_order_no,lines,status"
+    $rows = Get-Rows $uri
+    if (-not $rows.Count) { return }
+    $map = Get-ItemKeyMap $company
+    foreach ($r in $rows) {
+        $soNo = "$($r.sage_order_no)"
+        $hit = (Get-SoList $company) | Where-Object { "$($_.ReferenceNumber)" -eq $soNo } | Select-Object -First 1
+        if (-not $hit) { continue }  # missing-SO case belongs to Close-MissingOrders
+        try {
+            $so = $company.Factories.SalesOrderFactory.Load($hit.Key)
+        } catch { continue }
+        # per-item shipped totals off the SO lines (item can span lines - sum)
+        $shippedByItem = @{}
+        foreach ($ln in $so.SalesOrderLines) {
+            $iid = (Get-LineItemId $ln $company $map).Trim().ToUpper()
+            if (-not $iid) { continue }
+            if (-not $shippedByItem.ContainsKey($iid)) { $shippedByItem[$iid] = [decimal]0 }
+            try { $shippedByItem[$iid] += [decimal]$ln.QuantityShipped } catch { }
+        }
+        $lines = $r.lines
+        if (-not $lines) { continue }
+        $dirty = $false
+        foreach ($l in $lines) {
+            $lid = "$($l.item_id)".Trim().ToUpper()
+            $tot = $null
+            foreach ($k in $shippedByItem.Keys) {
+                if ($lid -match [regex]::Escape($k) -or $k -match [regex]::Escape($lid)) {
+                    $tot = $shippedByItem[$k]
+                }
+            }
+            if ($null -ne $tot) {
+                $cur = 0
+                try { $cur = [decimal]($l.qty_shipped) } catch { $cur = 0 }
+                if ($cur -ne $tot -or -not ($l.PSObject.Properties.Name -contains 'qty_shipped')) {
+                    $l | Add-Member -NotePropertyName qty_shipped -NotePropertyValue $tot -Force
+                    $dirty = $true
+                }
+            }
+        }
+        $closed = $false
+        try { $closed = [bool]$so.IsClosed } catch { }
+        $newStatus = $null
+        if ($closed -and "$($r.status)" -ne 'complete') { $newStatus = 'complete' }
+        elseif (-not $closed -and "$($r.status)" -eq 'open') {
+            # anything shipped at all -> visually partial
+            $anyShipped = $false
+            foreach ($l in $lines) { try { if ([decimal]($l.qty_shipped) -gt 0) { $anyShipped = $true } } catch { } }
+            if ($anyShipped) { $newStatus = 'partial' }
+        }
+        if ($dirty -or $newStatus) {
+            $body = @{ lines = $lines; updated_at = 'now()' }
+            if ($newStatus) { $body['status'] = $newStatus }
+            $json = $body | ConvertTo-Json -Depth 6
+            try {
+                Invoke-RestMethod -Uri "$SUPABASE_URL/rest/v1/open_orders`?order_key=eq.$($r.order_key)" `
+                    -Method Patch -Headers (Headers) -Body $json -TimeoutSec 20 | Out-Null
+                if ($newStatus -eq 'complete') {
+                    Write-Host "[~] $($r.order_key.Substring(0,8)) complete - SO $soNo closed in Sage" -ForegroundColor DarkYellow
+                }
+            } catch { Write-Host "  [!] shipped-sync patch failed: $_" -ForegroundColor Yellow }
+        }
+    }
+}
+
 # Create a sales invoice from a sales order using the packed (shipped)
 # quantities. AddSalesOrderLine() links each invoice line back to its SO
 # line - Sage ships that quantity and closes the SO when fully shipped.
@@ -691,12 +762,16 @@ function New-SalesInvoice($company, [string]$soNo, $packLines, $freight, $freigh
         }
         if ($null -eq $qty -or $qty -le 0) { continue }
         # Distribute the item's remaining packed qty across its SO lines in
-        # order, never shipping more than the line itself holds.
+        # order. Cap by the line's REMAINING quantity (ordered - already
+        # shipped): multi-invoice backorder rounds must never re-ship what
+        # earlier invoices already shipped.
         $shipQty = [decimal]$qty
         try {
-            $lineQty = [decimal]$soLn.Quantity
-            if ($lineQty -gt 0 -and $shipQty -gt $lineQty) { $shipQty = $lineQty }
+            $remaining = [decimal]$soLn.Quantity
+            try { $remaining -= [decimal]$soLn.QuantityShipped } catch { }
+            if ($shipQty -gt $remaining) { $shipQty = $remaining }
         } catch { }
+        if ($shipQty -le 0) { continue }
         $wantSum[$hitKey] = $qty - $shipQty
         $invLn = $inv.AddSalesOrderLine($soLn)
         $invLn.Quantity = [decimal]$shipQty
@@ -797,6 +872,7 @@ Write-Host "Sage bridge v3 polling every $POLL_SECONDS s - Ctrl+C to stop"
 $sess = $null
 $idleSweeps = 0
 $script:holdMsg = @{}
+$script:lastShipSync = [datetime]::MinValue
 $pauseFile = Join-Path $PSScriptRoot 'PAUSE'
 
 # Quiet window (PAUSE_START/PAUSE_END in .env, HH:mm; optional PAUSE_DAYS as a
@@ -1008,7 +1084,10 @@ while ($true) {
                     } else {
                         $invNo = New-SalesInvoice $sess.Company "$($row.payload.sage_order_no)" $row.payload.lines $row.payload.freight $row.payload.freight_service
                         Finish-Order $key 'done' $invNo
-                        try { Set-OrderStatus $row.payload.parent_order 'complete' } catch { }
+                        # Completion is NOT marked here: partial invoices leave
+                        # the SO open for backorder rounds. Sync-ShippedQuantities
+                        # flips the row to complete when Sage closes the order
+                        # (SmartPosting posts asynchronously - the close lags).
                         Write-Host "[+] $($key.Substring(0,8)) -> Sage invoice $invNo (from SO $($row.payload.sage_order_no))"
                     }
                 } elseif ($row.job_type -eq 'adjust_inventory') {
@@ -1074,6 +1153,15 @@ while ($true) {
         }
         try { Close-MissingOrders $sess.Company } catch {
             Write-Host "  [!] missing-order check failed: $_" -ForegroundColor Yellow
+        }
+        # Throttled: a full SO load per open order every 30s sweep would
+        # hammer the COM session. 5-minute cadence is plenty - backorder
+        # rounds are hours apart and SmartPosting lags minutes anyway.
+        if ((Get-Date) - $script:lastShipSync -gt [TimeSpan]::FromMinutes(5)) {
+            $script:lastShipSync = Get-Date
+            try { Sync-ShippedQuantities $sess.Company } catch {
+                Write-Host "  [!] shipped-qty sync failed: $_" -ForegroundColor Yellow
+            }
         }
         # On-change import: launch the AutoIt importer once per sweep if any
         # build rows were written. The 5-min scheduled task remains as a

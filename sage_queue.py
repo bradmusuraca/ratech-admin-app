@@ -193,7 +193,7 @@ def list_open_orders(include_done=False, limit=50):
     params = {'order': 'created_at.asc', 'limit': str(limit),
               'select': 'order_key,customer_id,customer_po,status,lines,sage_order_no,packed_by,created_at'}
     if not include_done:
-        params['status'] = 'in.(open,short)'
+        params['status'] = 'in.(open,short,partial)'
     resp = requests.get(_url(OPEN_TABLE, **params), headers=_headers(), timeout=20)
     resp.raise_for_status()
     return resp.json()

@@ -41,6 +41,12 @@ alter table sage_order_queue drop constraint if exists sage_order_queue_status_c
 alter table sage_order_queue add constraint sage_order_queue_status_check
     check (status in ('pending','processing','done','error','superseded'));
 
+-- Multi-invoice backorders: 'partial' = some lines invoiced, balance still
+-- open in Sage. Applied live 2026-12-16.
+alter table open_orders drop constraint if exists open_orders_status_check;
+alter table open_orders add constraint open_orders_status_check
+    check (status in ('open','short','partial','complete'));
+
 -- Source document (order PDF) kept per order so the packing page can show
 -- the original paperwork next to the freight widget. Base64 text keeps it
 -- in Postgres - no Storage bucket to configure.

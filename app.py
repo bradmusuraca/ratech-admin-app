@@ -25,7 +25,7 @@ from sage_queue import (is_configured as sage_queue_configured,
                         queue_orders as sage_queue_push,
                         queue_status as sage_queue_status,
                         create_open_orders, list_open_orders,
-                        update_packed, queue_qty_update, queue_invoice,
+                        update_packed, queue_invoice,
                         queue_assembly_build, delete_open_order,
                         queue_order_void, queue_inventory_adjustment,
                         note_line_adjustment, transactions_from_sage_df,
@@ -2675,8 +2675,9 @@ if page == "Order Processing":
 elif page == "Create Invoices":
     st.header("📦 Create Invoices")
     st.caption("Packing list: enter the quantity actually packaged on each "
-               "line, then mark the order. Short orders are pushed back to "
-               "Sage automatically.")
+               "line, then mark the order. Partial shipments invoice what's "
+               "packed — the balance stays open in Sage as a backorder, and "
+               "the order stays here until the last item ships.")
 
     if not sage_queue_configured():
         st.warning("Supabase not configured - see sage_bridge/README.md")
@@ -2689,7 +2690,7 @@ elif page == "Create Invoices":
             st.error(f"Could not load open orders: {e}")
         if not open_orders:
             st.info("No open sales orders.")
-        badge = {'open': '🟡', 'short': '🟠', 'complete': '✅'}
+        badge = {'open': '🟡', 'short': '🟠', 'partial': '🟠', 'complete': '✅'}
         for o in open_orders:
             so_no = o.get('sage_order_no') or '—'
             title = (f"{badge.get(o['status'], '⚪')} SO {so_no} · "
@@ -2750,11 +2751,12 @@ elif page == "Create Invoices":
                     'Description': ('⚙ ' if l.get('assembly') else '')
                                    + str(l.get('description') or ''),
                     'Required': l.get('qty_required'),
+                    'Shipped': (l.get('qty_shipped') or 0),
                     'Packed': _pk(i, l),
                     'Line Total Amount': _line_amt(l.get('item_id'), _pk(i, l)),
                 } for i, l in enumerate(raw_lines)])
                 _dis = (list(df.columns) if o['status'] == 'complete'
-                        else ['Line Total Amount'])
+                        else ['Shipped', 'Line Total Amount'])
                 _pv = st.session_state.setdefault(f"packver_{o['order_key']}", 0)
                 _fc1, _fc2 = st.columns([4, 1])
                 with _fc2:
@@ -3068,7 +3070,7 @@ elif page == "Create Invoices":
                 bc1, bc2 = st.columns([4, 1])
                 with bc1:
                     mark = st.button(
-                        "⚠️ Mark Short — update Sage" if any_short else "✅ Mark Complete",
+                        "📦 Ship Partial — rest backorders" if any_short else "✅ Mark Complete",
                         key=f"done_{o['order_key']}", type='primary',
                         disabled=(o['status'] == 'complete'),
                         use_container_width=True)
@@ -3087,20 +3089,40 @@ elif page == "Create Invoices":
                             st.error(f"Could not delete: {e}")
                 if mark:
                     try:
+                        # Multi-invoice backorder model: Packed is the
+                        # CUMULATIVE total across all rounds. The invoice
+                        # ships only the delta over what Sage already shipped
+                        # (qty_shipped, synced back by the bridge). The sales
+                        # order itself is never quantity-mangled - it stays
+                        # open in Sage until fully shipped, and the shortage
+                        # shows in Sage's backorder report.
+                        over = [(str(r['Item']), float(r['Packed']), float(r['Required']))
+                                for _, r in ed.iterrows()
+                                if pd.notna(r['Packed']) and pd.notna(r['Required'])
+                                and float(r['Packed']) > float(r['Required'])]
+                        if over:
+                            raise ValueError(
+                                "Packed can't exceed Required: "
+                                + ", ".join(f"{i} ({p:g} > {q:g})" for i, p, q in over))
                         new_lines = []
                         builds = []
+                        inv_lines = []
+                        any_new = False
                         for i, (_, r) in enumerate(ed.iterrows()):
                             prev = raw_lines[i] if i < len(raw_lines) else {}
                             desc = re.sub(r'^⚙ ', '', str(r['Description']))
                             packed_qty = (float(r['Packed'])
                                           if pd.notna(r['Packed']) else 0)
                             prev_built = float(prev.get('built_qty') or 0)
+                            prev_shipped = float(prev.get('qty_shipped') or 0)
+                            delta = packed_qty - prev_shipped
                             new_lines.append({
                                 'item_id': r['Item'],
                                 'description': desc,
                                 'qty_required': r['Required'],
                                 'qty_packed': (r['Packed']
                                                if pd.notna(r['Packed']) else None),
+                                'qty_shipped': prev.get('qty_shipped'),
                                 'assembly': bool(prev.get('assembly')),
                                 'built_qty': (packed_qty
                                               if prev.get('assembly')
@@ -3112,40 +3134,50 @@ elif page == "Create Invoices":
                                     'item_id': r['Item'],
                                     'qty': packed_qty - prev_built,
                                     'description': desc})
+                            if delta > 0:
+                                any_new = True
+                                inv_lines.append({
+                                    'item_id': r['Item'],
+                                    'qty_packed': delta})
                         update_packed(o['order_key'], new_lines,
-                                      'short' if any_short else 'complete',
+                                      'partial' if any_short else 'complete',
                                       packed_by=packed_by)
                         if builds:
                             queue_assembly_build(o['order_key'], builds)
-                        if any_short and o.get('sage_order_no'):
-                            queue_qty_update(o['order_key'], o['sage_order_no'],
-                                             new_lines)
-                            st.warning("Marked short — quantity update queued for Sage.")
-                        elif any_short:
-                            st.warning("Marked short — Sage SO number not known yet; "
-                                       "the office will need to enter this manually.")
+                        if not any_new:
+                            st.warning("Nothing new packed since the last "
+                                       "invoice — nothing to ship.")
+                        elif o.get('sage_order_no'):
+                            try:
+                                # Fold the selected FedEx service onto the
+                                # invoice job ('(no freight)' => None).
+                                freight = None
+                                fq = fr_q.get(o['order_key'])
+                                pick = st.session_state.get(f"frr_{o['order_key']}")
+                                if fq and pick and pick != '(no freight)':
+                                    lbl = {f"{q['name']} — ${q['amount']:.2f}"
+                                           + (f" ({q['transit']})" if q.get('transit') else ""): q
+                                           for q in fq['quotes']}
+                                    q = lbl.get(pick)
+                                    if q:
+                                        freight = {'amount': q['amount'],
+                                                   'service': q['service']}
+                                queue_invoice(o['order_key'],
+                                              o['sage_order_no'], inv_lines,
+                                              freight=freight)
+                                st.info("Invoice queued for Sage"
+                                        + (" — partial; the rest stays backordered."
+                                           if any_short else "") + ".")
+                            except Exception as e:
+                                st.warning(f"Could not queue invoice: {e}")
                         else:
-                            if o.get('sage_order_no'):
-                                try:
-                                    # Fold the selected FedEx service onto the
-                                    # invoice job ('(no freight)' => None).
-                                    freight = None
-                                    fq = fr_q.get(o['order_key'])
-                                    pick = st.session_state.get(f"frr_{o['order_key']}")
-                                    if fq and pick and pick != '(no freight)':
-                                        lbl = {f"{q['name']} — ${q['amount']:.2f}"
-                                               + (f" ({q['transit']})" if q.get('transit') else ""): q
-                                               for q in fq['quotes']}
-                                        q = lbl.get(pick)
-                                        if q:
-                                            freight = {'amount': q['amount'],
-                                                       'service': q['service']}
-                                    queue_invoice(o['order_key'],
-                                                  o['sage_order_no'], new_lines,
-                                                  freight=freight)
-                                    st.info("Invoice queued for Sage.")
-                                except Exception as e:
-                                    st.warning(f"Could not queue invoice: {e}")
+                            st.warning("Sage SO number not known yet — "
+                                       "the office will need to enter this manually.")
+                        if any_short:
+                            st.warning("Partial shipment — the balance stays open "
+                                       "in Sage as a backorder. Pack the rest here "
+                                       "when it ships.")
+                        else:
                             st.success("Marked complete.")
                         st.rerun()
                     except Exception as e:
