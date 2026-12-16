@@ -4,7 +4,7 @@ $bytes = [Convert]::FromBase64String($row[0].b64)
 [IO.File]::WriteAllBytes('C:\sage_bridge\bridge.ps1', $bytes)
 Copy-Item C:\sage_bridge\bridge.ps1 C:\sage_bridge\sage_bridge_run.ps1 -Force
 $fh = (Get-FileHash C:\sage_bridge\bridge.ps1 -Algorithm SHA256).Hash
-Write-Host ('written ' + $bytes.Length + ' bytes; sha256 match: ' + ($fh -eq 'F1D1100787BA57FC534DC988D7B8922B932B97C87CC2C5D254E60B6896671044'))
+Write-Host ('written ' + $bytes.Length + ' bytes; sha256 match: ' + ($fh -eq 'C24ACA6AAB10D81713ED6387CCB8C117C889E5F8007A88A0E543F6B253FF6382'))
 Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'sage_bridge_run\.ps1' } | ForEach-Object {
     Write-Host ('stopping bridge pid ' + $_.ProcessId); Stop-Process -Id $_.ProcessId -Force
 }

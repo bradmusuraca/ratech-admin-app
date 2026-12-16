@@ -1,5 +1,5 @@
 # Ratech -> Sage 50 bridge (PowerShell + Sage.Peachtree.API managed .NET API).
-# No Python, no SDK install, no COM registration — uses the API assembly
+# No Python, no SDK install, no COM registration ??? uses the API assembly
 # already installed with Sage 50 at C:\Program Files (x86)\Sage\Peachtree\API.
 #
 # MUST run in 32-bit PowerShell (Sage is 32-bit):
@@ -15,6 +15,17 @@ $ErrorActionPreference = 'Stop'
 if ([Environment]::Is64BitProcess -and (Test-Path "$env:windir\SysWOW64\WindowsPowerShell\v1.0\powershell.exe")) {
     & "$env:windir\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -ExecutionPolicy Bypass -File $PSCommandPath
     exit $LASTEXITCODE
+}
+
+# Single instance. Two concurrent bridges corrupt each other's Sage COM
+# sessions (enumeration errors, crashed processes) - historically the
+# start_bridge watchdog spawned a second copy because its process-name
+# check missed the AV-renamed sage_bridge_run.ps1. The mutex is the hard
+# guarantee regardless of how the duplicate gets launched.
+$script:instanceMutex = New-Object System.Threading.Mutex($false, 'RatechSageBridgeSingleInstance')
+if (-not $script:instanceMutex.WaitOne(0)) {
+    Write-Host "[x] another bridge instance is already running - exiting" -ForegroundColor Yellow
+    exit 0
 }
 
 # ---- config ----
@@ -70,7 +81,7 @@ function Headers {
 }
 
 # Invoke-RestMethod in PS 5.1 can return a JSON array wrapped as ONE
-# object instead of one element per row — flatten to real rows.
+# object instead of one element per row ??? flatten to real rows.
 function Get-Rows($uri) {
     $r = Invoke-RestMethod -Uri $uri -Headers (Headers) -TimeoutSec 20
     $rows = @()
@@ -120,7 +131,7 @@ function Open-SageCompany {
     $session = New-Object Sage.Peachtree.API.PeachtreeSession
     Write-Host "  [.] begin..." -ForegroundColor DarkGray
     $session.Begin($APP_ID)
-    # Exact match first — substring matching can grab the wrong company
+    # Exact match first ??? substring matching can grab the wrong company
     # (e.g. 'Precision Gasket / Ratech' also -matches 'RATECH').
     Write-Host "  [.] company list..." -ForegroundColor DarkGray
     $cid = $session.CompanyList() | Where-Object {
@@ -139,7 +150,7 @@ function Open-SageCompany {
               (($session.CompanyList() | ForEach-Object { $_.CompanyName }) -join ', ')
     }
     # RequestAccess activates the grant for this session (VerifyAccess
-    # alone only inspects it — Open fails with "Authentication failed").
+    # alone only inspects it ??? Open fails with "Authentication failed").
     Write-Host "  [.] request access ($($cid.CompanyName))..." -ForegroundColor DarkGray
     $auth = $session.RequestAccess($cid)
     if ("$auth" -notmatch 'Grant|Allow|Success|Authorized') {
@@ -151,7 +162,7 @@ function Open-SageCompany {
 }
 
 # Resolve an entity's Key (EntityReference) by its ID, cached per sweep.
-# NOTE: factory.List() returns an UNLOADED collection — .Load() first.
+# NOTE: factory.List() returns an UNLOADED collection ??? .Load() first.
 function Resolve-Ref($factory, [string]$id, $cache) {
     if ($cache.ContainsKey($id)) { return $cache[$id] }
     $list = $factory.List()
@@ -205,7 +216,7 @@ function New-SalesOrder($company, $payload, $refCache) {
             catch { Write-Host "  [!] G/L account $($line.gl_account) unresolved, using item default" -ForegroundColor Yellow }
         }
     }
-    # Sage requires an explicit reference number — take the next one
+    # Sage requires an explicit reference number ??? take the next one
     $so.ReferenceNumber = "$($company.Services.ReferenceNumber.TakeNextSalesOrderNumber())"
     $so.Save()
     $script:soList = $null   # new SO - invalidate the cached list
@@ -214,10 +225,10 @@ function New-SalesOrder($company, $payload, $refCache) {
 
 # ---- assembly support ----
 # BOM sources (in order of preference):
-#   bomlist.csv = Sage "Bill of Materials" list export — one row per component
+#   bomlist.csv = Sage "Bill of Materials" list export ??? one row per component
 #                 per revision; covers every assembly, built or not. The
 #                 highest Revision Number wins.
-#   bom.csv     = Sage "Inventory Assemblies Journal" export — only assemblies
+#   bom.csv     = Sage "Inventory Assemblies Journal" export ??? only assemblies
 #                 that were actually built in the export window; per-unit
 #                 component qty = Quantity / Quantity Built.
 # Returns @{ assemblyId -> @{ componentId -> qty }, "<id>_rev" -> revision }.
@@ -645,15 +656,16 @@ function Close-MissingOrders($company) {
 function Sync-ShippedQuantities($company) {
     $uri = "$SUPABASE_URL/rest/v1/open_orders`?status=in.(open,short,partial)&sage_order_no=not.is.null&select=order_key,sage_order_no,lines,status"
     $rows = Get-Rows $uri
+    Write-Host "  [.] shipped-sync: $($rows.Count) open row(s)" -ForegroundColor DarkGray
     if (-not $rows.Count) { return }
     $map = Get-ItemKeyMap $company
     foreach ($r in $rows) {
         $soNo = "$($r.sage_order_no)"
         $hit = (Get-SoList $company) | Where-Object { "$($_.ReferenceNumber)" -eq $soNo } | Select-Object -First 1
-        if (-not $hit) { continue }  # missing-SO case belongs to Close-MissingOrders
+        if (-not $hit) { Write-Host "  [.] shipped-sync: SO $soNo not in list - skip" -ForegroundColor DarkGray; continue }
         try {
             $so = $company.Factories.SalesOrderFactory.Load($hit.Key)
-        } catch { continue }
+        } catch { Write-Host "  [!] shipped-sync: SO $soNo load failed: $_" -ForegroundColor Yellow; continue }
         # per-item shipped totals off the SO lines (item can span lines - sum)
         $shippedByItem = @{}
         foreach ($ln in $so.SalesOrderLines) {
@@ -677,7 +689,9 @@ function Sync-ShippedQuantities($company) {
                 $cur = 0
                 try { $cur = [decimal]($l.qty_shipped) } catch { $cur = 0 }
                 if ($cur -ne $tot -or -not ($l.PSObject.Properties.Name -contains 'qty_shipped')) {
-                    $l | Add-Member -NotePropertyName qty_shipped -NotePropertyValue $tot -Force
+                    # double, not raw decimal - Sage decimals serialize with a
+                    # 19-digit fraction tail in ConvertTo-Json
+                    $l | Add-Member -NotePropertyName qty_shipped -NotePropertyValue ([double]$tot) -Force
                     $dirty = $true
                 }
             }
@@ -693,6 +707,7 @@ function Sync-ShippedQuantities($company) {
             if ($anyShipped) { $newStatus = 'partial' }
         }
         if ($dirty -or $newStatus) {
+            Write-Host "  [.] shipped-sync: SO $soNo dirty=$dirty newStatus=$newStatus items=$(($shippedByItem.Keys | Sort-Object) -join ',')" -ForegroundColor DarkGray
             $body = @{ lines = $lines; updated_at = 'now()' }
             if ($newStatus) { $body['status'] = $newStatus }
             $json = $body | ConvertTo-Json -Depth 6
@@ -1157,7 +1172,10 @@ while ($true) {
         # Throttled: a full SO load per open order every 30s sweep would
         # hammer the COM session. 5-minute cadence is plenty - backorder
         # rounds are hours apart and SmartPosting lags minutes anyway.
-        if ((Get-Date) - $script:lastShipSync -gt [TimeSpan]::FromMinutes(5)) {
+        # NOTE: never write `(Get-Date) - $x -gt [TimeSpan]...` unparenthesized -
+        # comparison binding mangles the parse; compare .TotalMinutes instead.
+        $shipSyncElapsed = ((Get-Date) - $script:lastShipSync).TotalMinutes
+        if ($shipSyncElapsed -gt 5) {
             $script:lastShipSync = Get-Date
             try { Sync-ShippedQuantities $sess.Company } catch {
                 Write-Host "  [!] shipped-qty sync failed: $_" -ForegroundColor Yellow
@@ -1196,3 +1214,4 @@ while ($true) {
     }
     Start-Sleep -Seconds $POLL_SECONDS
 }
+
