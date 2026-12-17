@@ -82,6 +82,19 @@ if ($proc.ExitCode -eq 0) {
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     Move-Item $PENDING (Join-Path $ARCHIVE "assembly_$stamp.csv") -Force
     Log "OK: imported and archived assembly_$stamp.csv"
+} elseif ($proc.ExitCode -in @(2, 3, 4)) {
+    # Never-started failures: exit 2 = no peachw window, exit 3 = the
+    # Import/Export picker never opened, exit 4 = the template window never
+    # opened. In all three the import never read the file, so NOTHING could
+    # have posted - the rows are safe to retry. Put them back into the builds
+    # file so the next scheduled run tries again automatically (Sage being
+    # closed or hung is the common case and heals itself once someone reopens
+    # the company - no manual replay needed).
+    Log "RETRY: import never started (exit $($proc.ExitCode)) - rows returned to assembly_builds.csv"
+    $existing = @(Get-Content $BUILDS | Where-Object { $_.Trim().Length -gt 0 })
+    $combined = @($HEADER) + @($existing | Where-Object { $_ -ne $HEADER }) + @($data)
+    Set-Content $BUILDS $combined
+    Remove-Item $PENDING -Force -ErrorAction SilentlyContinue
 } else {
     # Rejected/partial import: move rows aside for review - NOT back to the
     # builds file (records before an error may have imported, and re-adding
