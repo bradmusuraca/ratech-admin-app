@@ -2216,9 +2216,18 @@ if page == "Order Processing":
                     st.session_state.ss_batch_results = []
                     st.session_state.ss_selected = set()
                     st.rerun()
-            elif not _sel_orders:
-                st.info("Selected orders already have labels.")
+            # The new-batch options render whether or not a finished batch is
+            # still in reprint mode above - no Clear-batch ritual needed to
+            # start the next run. Running a new batch replaces the printable
+            # PDF, so warn when one is still hanging around.
+            if not _sel_orders:
+                if not st.session_state.ss_batch_pdf:
+                    st.info("Selected orders already have labels.")
             else:
+                if st.session_state.ss_batch_pdf:
+                    st.divider()
+                    st.write("**Start a new batch** ⬇ — print or download the "
+                             "finished batch above first; a new run replaces it.")
                 st.caption(f"{len(_sel_orders)} order(s) selected — each ships with "
                            "the carrier/service/package preset already set in "
                            "ShipStation.")
