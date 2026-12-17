@@ -2619,14 +2619,32 @@ if page == "Order Processing":
                                     packed_new, _ = create_open_orders(sage_df)
                                     if packed_new:
                                         msg += f" {len(packed_new)} released to packing."
-                                    # Keep each order's source PDF so the
+                                    # Keep each order's source document so the
                                     # packing page can display it for the
-                                    # packer's ship-to double-check.
+                                    # packer's ship-to double-check. PDF orders
+                                    # store the PDF; plain-email orders (e.g.
+                                    # Summit - no attachment) store the email
+                                    # body text instead.
                                     doc_map = {}
                                     for _inv in st.session_state.invoices:
-                                        if _inv.get('pdf_bytes') and _inv.get('df') is not None:
-                                            for _po in _inv['df']['Purchase Order Number'].astype(str):
-                                                doc_map[_po] = (_inv['name'], _inv['pdf_bytes'])
+                                        if _inv.get('df') is None or 'Purchase Order Number' not in _inv['df'].columns:
+                                            continue
+                                        if _inv.get('pdf_bytes'):
+                                            _doc = (_inv['name'], _inv['pdf_bytes'], None)
+                                        elif _inv.get('extracted_text'):
+                                            _em = _inv.get('email') or {}
+                                            _hdr = ''
+                                            if _em:
+                                                _hdr = (f"From: {_em.get('sender', '')}\n"
+                                                        f"Date: {_em.get('date', '')}\n"
+                                                        f"Subject: {_em.get('subject', '')}\n"
+                                                        + '-' * 40 + '\n\n')
+                                            _doc = (_inv['name'], None,
+                                                    _hdr + _inv['extracted_text'])
+                                        else:
+                                            continue
+                                        for _po in _inv['df']['Purchase Order Number'].astype(str):
+                                            doc_map[_po] = _doc
                                     try:
                                         store_order_docs(sage_df, doc_map)
                                     except Exception:
@@ -2937,10 +2955,20 @@ elif page == "Create Invoices":
                                          caption=_doc.get('file_name') or 'order document')
                             except Exception:
                                 st.caption("Couldn't render the stored order PDF.")
+                        elif _doc.get('body_text'):
+                            # Plain-email orders (e.g. Summit) have no PDF -
+                            # show the original email body in the same spot.
+                            st.caption(_doc.get('file_name') or 'order email')
+                            try:
+                                _ec = st.container(height=400)
+                            except TypeError:
+                                _ec = st.container()
+                            with _ec:
+                                st.text(_doc['body_text'])
                         elif _doc.get('_err'):
-                            st.caption(f"Order PDF lookup failed: {_doc['_err']}")
+                            st.caption(f"Order doc lookup failed: {_doc['_err']}")
                         else:
-                            st.caption("No PDF stored for this order.")
+                            st.caption("No document stored for this order.")
                     # One row per box: weight required, dims optional (FedEx
                     # bills by dimensional weight when given). Wide fields.
                     n_pkg = st.number_input("Packages", min_value=1, max_value=20,

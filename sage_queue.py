@@ -435,19 +435,30 @@ def queue_invoice(order_key, sage_order_no, lines, freight=None):
 
 
 def store_order_docs(sage_df, doc_map):
-    """Save the source PDF per order so the packing page can show the
-    original paperwork. doc_map: customer_po -> (file_name, pdf_bytes)."""
+    """Save the source document per order so the packing page can show the
+    original paperwork. doc_map: customer_po -> (file_name, pdf_bytes,
+    body_text). pdf_bytes is None for plain-email orders (no attachment) —
+    the email body text is stored instead."""
     import base64
     rows = []
     for tx in transactions_from_sage_df(sage_df):
         doc = doc_map.get(tx['customer_po'])
-        if not doc or not doc[1]:
+        if not doc:
             continue
-        rows.append({
+        file_name = doc[0]
+        pdf_bytes = doc[1] if len(doc) > 1 else None
+        body_text = doc[2] if len(doc) > 2 else None
+        if not pdf_bytes and not body_text:
+            continue
+        row = {
             'order_key': _order_key(tx),
-            'file_name': doc[0],
-            'pdf_b64': base64.b64encode(doc[1]).decode(),
-        })
+            'file_name': file_name,
+        }
+        if pdf_bytes:
+            row['pdf_b64'] = base64.b64encode(pdf_bytes).decode()
+        if body_text:
+            row['body_text'] = body_text
+        rows.append(row)
     if not rows:
         return
     requests.post(
@@ -525,7 +536,7 @@ def get_order_doc(order_key):
     """Fetch the stored source document for a packing order."""
     resp = requests.get(
         _url(DOCS_TABLE, order_key=f'eq.{order_key}',
-             select='file_name,pdf_b64', limit='1'),
+             select='file_name,pdf_b64,body_text', limit='1'),
         headers=_headers(), timeout=30)
     resp.raise_for_status()
     rows = resp.json()

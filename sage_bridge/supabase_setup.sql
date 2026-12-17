@@ -57,6 +57,10 @@ create table if not exists order_docs (
     created_at     timestamptz not null default now()
 );
 
+-- Email orders (e.g. Summit) have no PDF - the original email body is
+-- stored here instead so the packing page can still show the source.
+alter table order_docs add column if not exists body_text text;
+
 alter table order_docs enable row level security;
 
 -- Third-party FedEx billing per customer: when set, the Create Invoices
