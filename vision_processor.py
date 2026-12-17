@@ -1126,7 +1126,7 @@ Required fields for each item:
 - Vendor (name or code)
 - Shipping Instructions
 - Comments
-- Inventory Item (part number or code - remove any "RAT -" or "RAT-" prefix if present)
+- Inventory Item (part number or code - cleaned as described below)
 - Description (item description)
 - Quantity (numeric)
 - Unit Price (numeric)
@@ -1134,7 +1134,10 @@ Required fields for each item:
 
 Important:
 - If the text contains email headers (From:, To:, Subject:, Date:), ignore them
-- If an item code starts with "RAT -" or "RAT-", remove that prefix and keep only the actual part number
+- If an item code starts with "RAT -", "RAT-" or "RAT ", remove that prefix and keep only the actual part number
+- Some purchase orders print the line number in front of the part number (e.g. "0001 RAT 6108") - never include the line number in Inventory Item
+- Some part numbers carry a trailing revision code like "A-A" (e.g. "6108 A-A") - remove that suffix and keep only the part number
+- If a part appears as two slashed forms (e.g. "RAT-4105 / RAT 4105"), use the plain numeric part without branding (e.g. "4105")
 - Return ONLY valid JSON, no explanations
 - Extract ALL items from the order
 

@@ -12,6 +12,7 @@ Table: see sage_bridge/supabase_setup.sql
 import os
 import hashlib
 import json
+import re
 from datetime import datetime
 import requests
 
@@ -55,10 +56,103 @@ def _order_key(tx):
     return hashlib.sha256(canonical.encode()).hexdigest()[:32]
 
 
+def _item_strip_candidates(c):
+    """One-step normalizations for vendor-decorated part text. Each returns
+    a simpler form; the resolver applies them breadth-first and only accepts
+    a candidate that exists in the Sage items table, so real part numbers
+    are never mangled."""
+    out = []
+    m = re.sub(r'\s+', ' ', c).strip()          # collapse whitespace
+    if m != c:
+        out.append(m)
+    m = re.sub(r'^\d{3,4}\s+', '', c)           # '0001 RAT 6108' -> 'RAT 6108'
+    if m != c:
+        out.append(m)
+    if '/' in c:                                # 'RAT-4105 / RAT 4105' -> 'RAT 4105'
+        tail = c.split('/')[-1].strip()
+        if tail and tail != c:
+            out.append(tail)
+    m = re.sub(r'\s*A-A\s*$', '', c, flags=re.IGNORECASE)   # trailing rev code
+    if m != c and m:
+        out.append(m)
+    m = re.sub(r'^RAT[-\s]?', '', c, flags=re.IGNORECASE)   # brand prefix
+    if m != c and m:
+        out.append(m)
+    return out
+
+
+def resolve_item_id(raw, known=None, aliases=None):
+    """Resolve source part text to a known Sage item id — exact/alias first,
+    then vendor-decorated forms (Nickels POs carry a line-number prefix,
+    RAT branding and an 'A-A' revision suffix: '0001 RAT 6108 A-A' ->
+    '6108'). Returns None when nothing resolves."""
+    raw = str(raw or '').strip()
+    if not raw:
+        return None
+    if known is None:
+        known = get_item_descriptions()
+    if aliases is None:
+        aliases = get_item_aliases()
+
+    def hit(c):
+        u = c.strip().upper()
+        if u in aliases:
+            return aliases[u]
+        if u in known:
+            return c.strip()
+        return None
+
+    direct = hit(raw)
+    if direct:
+        return direct
+    seen = {raw}
+    queue = [raw]
+    while queue and len(seen) < 80:
+        cur = queue.pop(0)
+        for nxt in _item_strip_candidates(cur):
+            if nxt in seen:
+                continue
+            h = hit(nxt)
+            if h:
+                return h
+            seen.add(nxt)
+            queue.append(nxt)
+    return None
+
+
+def resolve_sage_df_items(sage_df):
+    """Resolution pass over the Item ID column: decorated part text resolves
+    to real Sage items, and rows whose item is blank get one extraction
+    attempt from the description (LLM parses sometimes dump the whole
+    '0001 RAT 6108 A-A' cell there). No-op when the items table is empty."""
+    known = get_item_descriptions()
+    if not known:
+        return sage_df
+    aliases = get_item_aliases()
+    df = sage_df.copy()
+    for idx in df.index:
+        raw = str(df.at[idx, 'Item ID'] or '').strip()
+        if raw.lower() in ('nan', 'none'):
+            raw = ''
+        desc = str(df.at[idx, 'Description'] or '')
+        if raw:
+            hit = resolve_item_id(raw, known, aliases)
+            if hit:
+                df.at[idx, 'Item ID'] = hit
+        elif desc.strip():
+            hit = resolve_item_id(desc, known, aliases)
+            if hit:
+                df.at[idx, 'Item ID'] = hit
+                sage_desc = known.get(hit.strip().upper())
+                if sage_desc:
+                    df.at[idx, 'Description'] = sage_desc
+    return df
+
+
 def transactions_from_sage_df(sage_df):
     """Group the SO.CSV-shaped dataframe into per-transaction payloads.
     A new transaction starts each time SO/Proposal Distribution resets to 1."""
-    aliases = get_item_aliases()
+    sage_df = resolve_sage_df_items(sage_df)
     txs = []
     cur = None
     for _, r in sage_df.iterrows():
@@ -84,8 +178,7 @@ def transactions_from_sage_df(sage_df):
             }
             txs.append(cur)
         cur['lines'].append({
-            'item_id': aliases.get(str(r['Item ID']).strip().upper(),
-                                   str(r['Item ID'])),
+            'item_id': str(r['Item ID']),
             'description': str(r['Description']),
             'quantity': r['Quantity'],
             'unit_price': r['Unit Price'],
@@ -99,15 +192,18 @@ def transactions_from_sage_df(sage_df):
 def unknown_item_ids(sage_df):
     """Sage item IDs in the df that exist in neither the items table nor
     item_aliases — every one of these would error on the bridge. Empty list
-    when the items table isn't synced yet (nothing to validate against)."""
+    when the items table isn't synced yet (nothing to validate against).
+    Blank item rows are flagged too — they can never post."""
     known = get_item_descriptions()
     if not known:
         return []
-    aliases = get_item_aliases()
+    df = resolve_sage_df_items(sage_df)
     unknown = set()
-    for v in sage_df['Item ID']:
+    for v in df['Item ID']:
         item = str(v).strip()
-        if item and item.upper() not in known and item.upper() not in aliases:
+        if not item:
+            unknown.add('(blank item)')
+        elif item.upper() not in known:
             unknown.add(item)
     return sorted(unknown)
 
