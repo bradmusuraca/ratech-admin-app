@@ -453,16 +453,19 @@ def parse_order_text(extracted_text: str, gemini_api_key: Optional[str] = None) 
                 zone.append(l)
             return zone
 
-        # Locate item anchors: "0001" / "RAT-xxxx" / qty on consecutive lines
+        # Locate item anchors: "0001" / "RAT-xxxx" / qty on consecutive lines.
+        # Part numbers carry significant hyphenated suffixes (306TK-3 vs
+        # 306TK-4 are different kits in Sage) - the class must include '-'
+        # or everything after the second hyphen silently truncates.
         anchors = [i for i in range(start_idx, len(tbl_lines) - 2)
                    if re.match(r'^\d{4}$', tbl_lines[i])
-                   and re.match(r'^RAT-[A-Za-z0-9]+', tbl_lines[i + 1])
+                   and re.match(r'^RAT-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*', tbl_lines[i + 1])
                    and re.match(r'^\d+$', tbl_lines[i + 2])]
 
         money_re = re.compile(r'\$([\d,]+\.?\d*)')
         blocks = []
         for i in anchors:
-            part_num = re.match(r'^(RAT-[A-Za-z0-9]+)', tbl_lines[i + 1]).group(1)
+            part_num = re.match(r'^(RAT-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)', tbl_lines[i + 1]).group(1)
             qty = safe_int(tbl_lines[i + 2])
             middle = []
             unit_price = 0.0
