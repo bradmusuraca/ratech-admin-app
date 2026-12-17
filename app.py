@@ -2234,6 +2234,11 @@ if page == "Order Processing":
                     value=True, key='batch_sage_so',
                     help="Queue each shipped order's sales order into Sage "
                          "when the labels are created")
+                _bpick = st.checkbox(
+                    "Include pick list (last page of labels PDF)",
+                    value=True, key='batch_picklist',
+                    help="Append a combined pick sheet as the final page of "
+                         "the batch PDF so it prints with the labels")
                 _groups = {}
                 for o in _sel_orders:
                     _ak = (_addr_key(o) if _bcombine else None) or (
@@ -2416,20 +2421,39 @@ if page == "Order Processing":
                                 f"⚠️ Sage sales orders failed: {e3}"))
                     if pdfs:
                         # Append a pick list of the shipped orders so the
-                        # one print job carries labels + pick sheet.
-                        try:
-                            _pl = build_pick_list_pdf([
-                                (str(_o.get('orderNumber', '')),
-                                 build_shipstation_order_invoice(
-                                     _o, ('shipstation',
-                                          str(_o.get('orderId')
-                                               or _o.get('orderKey') or '')),
-                                     st.session_state.ss_store_map)['df'])
-                                for _o in so_orders])
-                            if _pl:
-                                pdfs.append(_pl)
-                        except Exception:
-                            pass
+                        # one print job carries labels + pick sheet. Each
+                        # order rebuilds independently - one bad order drops
+                        # out of the sheet instead of silently killing it.
+                        if _bpick:
+                            try:
+                                _pl_in = []
+                                _pl_bad = []
+                                for _o in so_orders:
+                                    try:
+                                        _pl_in.append((
+                                            str(_o.get('orderNumber', '')),
+                                            build_shipstation_order_invoice(
+                                                _o, ('shipstation',
+                                                     str(_o.get('orderId')
+                                                          or _o.get('orderKey') or '')),
+                                                st.session_state.ss_store_map)['df']))
+                                    except Exception:
+                                        _pl_bad.append(str(_o.get('orderNumber', '')))
+                                _pl = build_pick_list_pdf(_pl_in) if _pl_in else None
+                                if _pl:
+                                    pdfs.append(_pl)
+                                    results.append(('ok',
+                                        "📋 Pick list appended - last page(s) "
+                                        "of the labels PDF"))
+                                if _pl_bad:
+                                    results.append(('fail',
+                                        f"⚠️ Pick list missing order(s): "
+                                        f"{', '.join(_pl_bad)} - print it from "
+                                        "the Download button below"))
+                            except Exception as _epl:
+                                results.append(('fail',
+                                    f"⚠️ Pick list page failed to build: {_epl} "
+                                    "- use the Download button below"))
                         st.session_state.ss_batch_pdf = _merge_pdfs(pdfs)
                         st.session_state._print_batch = True
                     else:
