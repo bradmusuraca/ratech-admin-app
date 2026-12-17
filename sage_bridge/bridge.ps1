@@ -692,6 +692,18 @@ function Sync-ShippedQuantities($company) {
                     # double, not raw decimal - Sage decimals serialize with a
                     # 19-digit fraction tail in ConvertTo-Json
                     $l | Add-Member -NotePropertyName qty_shipped -NotePropertyValue ([double]$tot) -Force
+                    # qty_packed is the in-flight (queued, unconfirmed) qty in
+                    # the ship-now model: shipments landing in Sage confirm it,
+                    # so decrement by whatever this line's shipped qty rose.
+                    $increase = [double]($tot - $cur)
+                    if ($increase -gt 0) {
+                        $pk = 0.0
+                        try { $pk = [double]($l.qty_packed) } catch { $pk = 0.0 }
+                        if ($pk -gt 0) {
+                            $newPk = [math]::Max(0.0, $pk - $increase)
+                            $l | Add-Member -NotePropertyName qty_packed -NotePropertyValue $newPk -Force
+                        }
+                    }
                     $dirty = $true
                 }
             }
