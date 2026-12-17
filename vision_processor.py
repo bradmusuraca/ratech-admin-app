@@ -1138,6 +1138,7 @@ Important:
 - Some purchase orders print the line number in front of the part number (e.g. "0001 RAT 6108") - never include the line number in Inventory Item
 - Some part numbers carry a trailing revision code like "A-A" (e.g. "6108 A-A") - remove that suffix and keep only the part number
 - If a part appears as two slashed forms (e.g. "RAT-4105 / RAT 4105"), use the plain numeric part without branding (e.g. "4105")
+- When a line shows several price-like numbers, the correct Unit Price is the one where quantity x Unit Price equals the extended/line amount printed on the same line - other numbers are list prices, weights or codes
 - Return ONLY valid JSON, no explanations
 - Extract ALL items from the order
 

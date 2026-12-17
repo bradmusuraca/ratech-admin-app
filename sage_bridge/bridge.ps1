@@ -208,7 +208,10 @@ function New-SalesOrder($company, $payload, $refCache) {
         $ln.Description  = Trim-To "$(if ($sageDesc) { $sageDesc } else { $line.description })" 160
         $ln.Quantity     = [decimal]$line.quantity
         $ln.UnitPrice    = [decimal]$line.unit_price
-        $ln.Amount       = [decimal]$line.quantity * [decimal]$line.unit_price
+        # penny-rounded: wholesale prices carry 3-4 decimals (3.558 x 3 =
+        # 10.674) and Sage rejects sub-cent amounts - it stores the exact
+        # price but rounds the line amount (verified by probe)
+        $ln.Amount       = [math]::Round([decimal]$line.quantity * [decimal]$line.unit_price, 2)
         $ln.SalesTaxType = 1
         try { $ln.Validate() | Out-Null } catch { }
         if ($line.gl_account) {
@@ -802,7 +805,7 @@ function New-SalesInvoice($company, [string]$soNo, $packLines, $freight, $freigh
         $wantSum[$hitKey] = $qty - $shipQty
         $invLn = $inv.AddSalesOrderLine($soLn)
         $invLn.Quantity = [decimal]$shipQty
-        $invLn.Amount = [decimal]$shipQty * [decimal]$invLn.UnitPrice
+        $invLn.Amount = [math]::Round([decimal]$shipQty * [decimal]$invLn.UnitPrice, 2)
         $shipped++
     }
     if (-not $shipped) { throw "No invoice lines matched the packed items (SO lines: $($seen -join ', '); wanted: $($wantSum.Keys -join ', '))" }
