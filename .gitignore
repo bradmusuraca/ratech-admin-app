@@ -52,3 +52,10 @@ Thumbs.db
 credentials.json
 service-account.json
 .devin/config.local.json
+
+# Session artifacts (screenshots, probe staging, one-off captures)
+*.png
+.playwright-mcp/
+stage_*.json
+*.zip
+.env.txt
