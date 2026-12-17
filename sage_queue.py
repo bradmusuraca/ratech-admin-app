@@ -613,6 +613,22 @@ def get_queue_job(order_key):
     return rows[0] if rows else None
 
 
+def get_order_queue_state(order_key):
+    """Active bridge jobs belonging to an order (invoices, assembly builds).
+
+    Invoice/build job keys share the parent key's first 20 chars
+    ('<key20>-inv-<hash>' / '-asm-<hash>'), so match by prefix. The packing
+    page uses this to explain why a fully-shipped order is still waiting."""
+    resp = requests.get(
+        _url(order_key=f'like.{order_key[:20]}*',
+             job_type='in.(create_invoice,build_assembly)',
+             select='job_type,status,error,created_at',
+             order='created_at.desc', limit='10'),
+        headers=_headers(), timeout=20)
+    resp.raise_for_status()
+    return resp.json()
+
+
 # ---- Bridge pause switch ----
 
 def get_bridge_control():

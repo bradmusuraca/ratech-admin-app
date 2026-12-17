@@ -35,6 +35,7 @@ from sage_queue import (is_configured as sage_queue_configured,
                         delete_fedex_profile, get_item_descriptions,
                         get_item_aliases,
                         queue_po_lookup, get_queue_job,
+                        get_order_queue_state,
                         get_bridge_control, set_bridge_paused)
 from fedex import (is_configured as fedex_configured,
                    get_rates as fedex_get_rates,
@@ -2776,7 +2777,56 @@ elif page == "Create Invoices":
                     'Ship Now': _pk(i, l),
                     'Line Total Amount': _line_amt(l.get('item_id'), _pk(i, l)),
                 } for i, l in enumerate(raw_lines)])
-                _dis = (list(df.columns) if o['status'] == 'complete'
+                # Fully-covered check: every line's ordered qty is already
+                # shipped or in flight. In that state there is nothing valid
+                # left to enter - lock the editor and say loudly WHY the
+                # order is still here (invoice held/failed/in transit),
+                # instead of looking identical to an untouched order.
+                _remaining = [max(0.0, float(l.get('qty_required') or 0)
+                                  - float(l.get('qty_shipped') or 0)
+                                  - float(l.get('qty_packed') or 0))
+                              for l in raw_lines]
+                _all_covered = (bool(raw_lines)
+                                and all(r <= 0.0001 for r in _remaining))
+                _any_inflight = any(float(l.get('qty_packed') or 0) > 0
+                                    for l in raw_lines)
+                _locked = (_all_covered and o['status'] != 'complete')
+                if _any_inflight and o['status'] != 'complete':
+                    import time as _time
+                    _qs_key = f"qstate_{o['order_key']}"
+                    _qs = st.session_state.get(_qs_key)
+                    if not _qs or (_time.time() - _qs[0]) > 30:
+                        try:
+                            _qs = (_time.time(),
+                                   get_order_queue_state(o['order_key']))
+                        except Exception:
+                            _qs = (_time.time(), [])
+                        st.session_state[_qs_key] = _qs
+                    _jobs = _qs[1]
+                    _failed = [j for j in _jobs
+                               if j.get('status') in ('error', 'failed')]
+                    _held = [j for j in _jobs
+                             if j.get('status') == 'pending' and j.get('error')]
+                    _pending = [j for j in _jobs
+                                if j.get('status') == 'pending'
+                                and not j.get('error')]
+                    if _failed:
+                        st.error("❌ Invoice job failed in Sage — it will NOT "
+                                 "post by itself and needs attention: "
+                                 + str(_failed[0].get('error') or '(no error text)'))
+                    elif _held:
+                        st.warning("⏳ Invoice queued but held — "
+                                   + str(_held[0].get('error') or '')
+                                   + ". The order completes itself once this clears.")
+                    elif _locked and _pending:
+                        st.info("⏳ Invoice queued — the Sage bridge posts it on "
+                                "its next sweep. Nothing more to enter: this "
+                                "order closes itself when the invoice posts.")
+                    elif _locked:
+                        st.info("⏳ Everything on this order is shipped or "
+                                "queued — it closes itself once Sage confirms. "
+                                "Nothing more to enter.")
+                _dis = (list(df.columns) if (o['status'] == 'complete' or _locked)
                         else ['Shipped', 'Line Total Amount'])
                 _pv = st.session_state.setdefault(f"packver_{o['order_key']}", 0)
                 _fc1, _fc2 = st.columns([4, 1])
@@ -2784,7 +2834,7 @@ elif page == "Create Invoices":
                     if st.button("✅ Ship all remaining",
                                  key=f"fulfill_{o['order_key']}",
                                  help="Set every line's Ship Now = its unshipped remainder",
-                                 disabled=(o['status'] == 'complete'),
+                                 disabled=(o['status'] == 'complete' or _locked),
                                  use_container_width=True):
                         st.session_state[f"lastpack_{o['order_key']}"] = [
                             max(0.0, float(l.get('qty_required') or 0)
@@ -3108,7 +3158,7 @@ elif page == "Create Invoices":
                     mark = st.button(
                         "🚚 Ship Now",
                         key=f"done_{o['order_key']}", type='primary',
-                        disabled=(o['status'] == 'complete'),
+                        disabled=(o['status'] == 'complete' or _locked),
                         help="Invoice the entered quantities in Sage. Whatever "
                              "isn't entered stays open as a backorder.",
                         use_container_width=True)
