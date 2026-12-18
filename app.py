@@ -3232,6 +3232,20 @@ elif page == "Create Invoices":
                             raise ValueError(
                                 "Ship Now + already shipped can't exceed Ordered: "
                                 + ", ".join(f"{i} ({p:g} > {q:g})" for i, p, q in over))
+                        if not o.get('sage_order_no'):
+                            # Shipping before the bridge has processed the
+                            # create job means no SO number (so no invoice job)
+                            # and no assembly flags yet (so no builds) - the
+                            # quantities would save with nothing queued behind
+                            # them and the order would silently never process
+                            # (SO 57434, 2026-12-18). Block instead: nothing
+                            # saves, the user retries once the SO number lands.
+                            raise ValueError(
+                                "Sage hasn't finished creating this sales order yet "
+                                "(it takes a minute or two after the batch). Nothing "
+                                "was saved — wait a moment, refresh, and ship again. "
+                                "If this persists beyond a few minutes, the Sage "
+                                "order failed to create — check the Sage queue page.")
                         new_lines = []
                         builds = []
                         inv_lines = []
@@ -3301,9 +3315,6 @@ elif page == "Create Invoices":
                                             "shipped stays open as a backorder.")
                                 except Exception as e:
                                     st.warning(f"Could not queue invoice: {e}")
-                            else:
-                                st.warning("Sage SO number not known yet — "
-                                           "the office will need to enter this manually.")
                             # Clear the unsaved-edits cache so the next round
                             # starts blank; the inflight qty lives in qty_packed.
                             st.session_state[f"lastpack_{o['order_key']}"] = None
