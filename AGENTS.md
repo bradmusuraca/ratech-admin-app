@@ -107,3 +107,11 @@ Consolidated ToS replaces old ToS+Exhibits. Enforceable immediately for new dev 
 - **Insurance** (§16.4): professional, **cyber**, and general liability required during term + 3 yrs.
 - **No Intuit/QuickBooks marks** in app names, domains, URLs (§2.5). **FCRA** (§6.7): never use QB data for credit scoring/consumer reports. **Fees** (§5): Intuit can add platform/API fees on 30 days' notice. **Audit rights** (§6.1): keep compliance records, auditable 5 yrs post-term.
 - Build checklist: registered OAuth app only → production review before live keys → 30-day disconnect purge → 24h incident runbook → no-training AI provider terms + written subprocessor commitments → no Intuit marks in naming → privacy disclosure listing data collected.
+
+### Sage .PTB backup format (decoded 2026-12-24 — mobilemaxx-books/scripts/sage-migrate/ptb/)
+- **`.PTB` = plain ZIP** (`PK\x03\x04`) of the raw company folder — ~90 `.DAT` files + the full DDF dictionary (FILE/FIELD/INDEX/etc.). Readable offline, no Sage/COM/password.
+- `.DAT` = Actian Zen/Btrieve v9 (`46 43` 'FC' sig). Working Node reader in `scripts/sage-migrate/ptb/btrieve.cjs` (mobilemaxx-books repo): FCR → pageSize `fcr[0x2B]*256`, physical page scan, type byte @4 ('D'/'V'), slot walk, VAT fragment chains.
+- **v9 slot layouts**: var-file slot `[u32 stamp][u32 vatPageId][u16 fragNo]`, live iff u16@0≠0 (0xFFFF = live, not deleted — deleted slots have dead ptrs); fixed-file slot `[u32 stamp][u16 flag][u64 rowid][record@+14]`; VAT frag `[u32 nextPage][u16 nextFrag][data]`, dir entries count back from page end.
+- **FIELD.DDF = the whole schema** (8,853 field defs / ~96 fileIds): `{fieldId u16@0, fileId u16@2, name char20@4, type u8@24, offset u16@25, size u16@27}`. FILE.DDF only keeps ~3 user entries (Sage strips them) → map fileId→.DAT by record geometry + field names. Key tables: 30=chart, 35=customers, 52/79=journal headers, 53/80=journal rows, 55=items, 93=vendors, 11=addresses, 88=shipments, 15=period balances.
+- Journal records are structured binary, NOT encrypted (XOR across records shows shared field positions; `01 d7 07`=Jan 2007 date).
+- `sage_run.ps1` transport gotchas confirmed again: no `"` (stripped in transit), no multi-line, hex-encode binary output, deploy scripts via `bridge_deploy` b64 table (explicit id required, e.g. 90), exfil = gzip → `bridge-transfer` storage bucket POST.
