@@ -36,6 +36,16 @@ Streamlit order-management app (Streamlit Cloud: `ratech-app.streamlit.app`, rep
 - **Arbitrary SQL (incl. DDL) goes through the `exec_sql` RPC** — PostgREST can't run raw SQL and the VPN blocks direct Postgres ports. Call it via `run_sql.ps1` (`powershell -ExecutionPolicy Bypass -File run_sql.ps1 -Query "select now()"`, run from repo root — reads creds from `sage_bridge/.env`) or `POST $URL/rest/v1/rpc/exec_sql -d '{"query":"..."}'`. SELECTs/`RETURNING` return JSON rows; DDL/DML return `{"ok":true}`. One statement per call; service_role only, so it bypasses RLS — never use it for anything user-facing. If the RPC 404s, the `exec_sql` block at the bottom of `sage_bridge/supabase_setup.sql` hasn't been run in the SQL Editor yet.
 - Order keys are content hashes (`_order_key(tx)`) — e.g. SO 57300 = `c0757921f3917c1dbdff0101d96a1778`, SO 57302 = `6f631828d8e8cb87f111cba721f1f843`.
 
+### Sage 50 full-history extraction (Dec 24 2026 — the migration-grade recipe)
+
+- **Command channel reliability**: posting `command` text through node `-e`/PowerShell serialization double-wraps long strings as `{"value":...}` and eats `"` + `\` in unpredictable places. The reliable pattern: write the PS to `_cmdfile.txt` locally, post it via **`node sage_run.cjs _cmdfile.txt`** (file-based, no shell quoting). Deploy big scripts by base64-encode → the remote decodes (`_deploy via bytes`). ANY double-quote in inline commands dies — use single-quoted PS + string concat, or go through the file.
+- **Full-history entity extraction works unfiltered**: `Company.GetListExport(Sage::Entity)` + `.Load()` loads ~62s then streams rows at **~4.3-4.8 rows/s per process** with stable memory (~150-700MB cycling via GC). **Parallelization scales linearly** — 3 concurrent processes each kept full speed (tested on SalesInvoice). List rows ALREADY carry full line detail — do NOT re-`Load(key)` per row (that was the OOM trap).
+- **`LoadModifiers.Filters` exists and works** for entity properties — `SalesInvoice.Date = "2000-01-01"` filtered 5624 rows in 1s — but chunk-labeled extraction runs produced DUPLICATE full extracts (filter computed, never applied to `Load()`), so treat `*-cN.jsonl` files as full-range duplicates, not partitions.
+- **Slowest step = PS serialization**, not COM. A compiled C# `System.Reflection` serializer inside the extractor gives ~10-50x on the serialize side but COM enumeration still bounds at ~4.5 rows/s/entity — parallelize across entities/processes instead of optimizing one stream.
+- **Exfil**: gzip on JOHN-PC → upload to Supabase Storage bucket `bridge-transfer` → local download+gunzip (46.9MB→3.27MB). Never try to stream raw through `sage_commands` output (row caps + quoting).
+- Output lives in `C:\sage_bridge\extract-full\` (NOT `extract\` — that dir has stale partial files). Trust `ENTITY-DONE`/`DONE`/`SWEEP-DONE` log lines for completion; file existence is not proof (overlapping sweeps skip existing files).
+- **Pervasive ODBC is dead**: `demodata` DSN opens but table reads fail Btrieve error 161 (limit/expired). Don't invest there; the COM path is the only one.
+
 ## Field lessons (mined from production sessions — full transcripts in C:\dev\session-archive\)
 
 ### ShipStation
