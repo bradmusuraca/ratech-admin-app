@@ -126,6 +126,113 @@ function Record-SoNumber([string]$key, [string]$soNo) {
     catch { Write-Host "  [!] open_orders update failed: $_" -ForegroundColor Yellow }
 }
 
+# ---- full-extraction support (migration read-only dump) ----
+function Convert-Entity($obj, [int]$depth = 0) {
+    if ($null -eq $obj) { return $null }
+    $t = $obj.GetType()
+    if ($obj -is [string] -or $t.IsPrimitive -or $obj -is [decimal] -or $obj -is [datetime] -or $t.IsEnum) {
+        if ($obj -is [datetime]) { return $obj.ToString('yyyy-MM-ddTHH:mm:ss') }
+        if ($t.IsEnum) { return $obj.ToString() }
+        return $obj
+    }
+    if ($depth -gt 5) { return $obj.ToString() }
+    if ($t.FullName -match 'PeachtreeSession|Factories\.|Company$' -and $depth -gt 0) { return $null }
+    if ($obj -is [System.Collections.IEnumerable] -and -not ($obj -is [string])) {
+        $arr = @()
+        $i = 0
+        foreach ($item in $obj) {
+            if ($i -ge 500) { $arr += '_TRUNCATED_'; break }
+            $arr += ,(Convert-Entity $item ($depth + 1))
+            $i++
+        }
+        return ,$arr
+    }
+    if ($t.FullName -notmatch 'Sage\.Peachtree') { return $obj.ToString() }
+    $h = [ordered]@{}
+    foreach ($p in $t.GetProperties([Reflection.BindingFlags]::Public -bor [Reflection.BindingFlags]::Instance)) {
+        if (-not $p.CanRead) { continue }
+        if ($p.GetIndexParameters().Count -gt 0) { continue }
+        try {
+            $v = $p.GetValue($obj, $null)
+            if ($null -ne $v) { $h[$p.Name] = Convert-Entity $v ($depth + 1) }
+        } catch {}
+    }
+    return $h
+}
+
+function Invoke-Extraction($company, $payload) {
+    # processes exactly one entity type per invocation, then requeues for the next.
+    $OUT = 'C:\sage_bridge\extract'
+    New-Item -ItemType Directory -Force -Path $OUT | Out-Null
+    try { Add-Type -AssemblyName System.Web.Extensions } catch {}
+    $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $js.MaxJsonLength = 2147483647
+    $js.RecursionLimit = 100
+    $ORDER = @('Account','Customer','Vendor','Employee','InventoryItem','PaymentTerms','SalesTaxCode','SalesTaxAgency','Job','Quote','Proposal','SalesOrder','PurchaseOrder','SalesInvoice','PurchaseInvoice','Receipt','CustomerPayment','Payment','CustomerCreditMemo','VendorCreditMemo','GeneralJournalEntry')
+    $entity = "$($payload.entity)"
+    if (-not $entity) { $entity = $ORDER[0] }
+    $idx = [array]::IndexOf($ORDER, $entity)
+    if ($idx -lt 0) { throw "unknown entity '$entity'" }
+    $outFile = Join-Path $OUT ($entity + '.jsonl')
+    $started = Get-Date
+    $prop = $company.Factories.GetType().GetProperty($entity + 'Factory')
+    if (-not $prop) {
+        if ($idx + 1 -lt $ORDER.Count) { $script:extractNext = $ORDER[$idx + 1] } else { $script:extractNext = '' }
+        return "no-factory for $entity"
+    }
+    $factory = $prop.GetValue($company.Factories, $null)
+    try { $list = $factory.List() } catch { throw "PHASE-LIST: $($_.Exception.Message)" }
+    try { $list.Load() } catch { throw "PHASE-LISTLOAD: $($_.Exception.Message)" }
+    $n = 0
+    $sw = New-Object System.IO.StreamWriter($outFile, $false, [System.Text.Encoding]::UTF8)
+    $script:extractRowErrs = 0
+    foreach ($item in $list) {
+        try {
+            $full = $null
+            try { $full = $factory.Load($item.Key) } catch { $script:extractRowErrs++; try { $full = $factory.Load($item) } catch {} }
+            $target = if ($full) { $full } else { $item }
+            $h = Convert-Entity $target
+            $sw.WriteLine($js.Serialize($h))
+            $n++
+        } catch {
+            $sw.WriteLine($js.Serialize(@{ _error = "$($_.Exception.Message)" }))
+        }
+    }
+    $sw.Close()
+    $secs = [int]((Get-Date) - $started).TotalSeconds
+    # manifest per type
+    $maniFile = Join-Path $OUT 'manifest.json'
+    $mani = @{}
+    if (Test-Path $maniFile) {
+        try {
+            $existing = Get-Content $maniFile -Raw | ConvertFrom-Json
+            $mani = @{}
+            foreach ($pp in $existing.PSObject.Properties) { $mani[$pp.Name] = $pp.Value }
+        } catch { $mani = @{} }
+    }
+    $mani[$entity] = @{ count = $n; seconds = $secs; at = (Get-Date -Format o) }
+    ($mani | ConvertTo-Json -Depth 4) | Out-File $maniFile -Encoding utf8
+    $script:extractNext = ''
+    if ($idx + 1 -lt $ORDER.Count) { $script:extractNext = $ORDER[$idx + 1] }
+    return "$entity : $n rows in ${secs}s"
+}
+
+function Enqueue-ExtractNext([string]$nextEntity) {
+    if (-not $nextEntity) { return }
+    try {
+        $h = Headers
+        $row = @{
+            order_key = "extract-" + $nextEntity.ToLower() + "-" + (Get-Date -Format 'HHmmss')
+            job_type  = 'extract_full'
+            status    = 'pending'
+            payload   = @{ entity = $nextEntity }
+        }
+        Invoke-RestMethod -Uri "$SUPABASE_URL/rest/v1/sage_order_queue" -Method Post `
+            -Headers $h -ContentType 'application/json' `
+            -Body (ConvertTo-Json -InputObject @($row) -Compress) -TimeoutSec 15 | Out-Null
+    } catch { Write-Host "  [!] requeue failed: $_" -ForegroundColor Yellow }
+}
+
 # ---- Sage session ----
 function Open-SageCompany {
     $session = New-Object Sage.Peachtree.API.PeachtreeSession
@@ -1157,6 +1264,12 @@ while ($true) {
                     $warn = Remove-SalesOrder $sess.Company "$($row.payload.sage_order_no)"
                     Finish-Order $key 'done' $null $warn
                     Write-Host "[+] $($key.Substring(0,8)) -> deleted Sage SO $($row.payload.sage_order_no)$(if($warn){" ($warn)"})"
+                } elseif ($row.job_type -eq 'extract_full') {
+                    $script:extractNext = ''
+                    $res = Invoke-Extraction $sess.Company $row.payload
+                    Finish-Order $key 'done' $null $res
+                    Write-Host "[+] extraction: $res"
+                    if ($script:extractNext) { Enqueue-ExtractNext $script:extractNext }
                 } else {
                     $soNo = New-SalesOrder $sess.Company $row.payload $refCache
                     Finish-Order $key 'done' $soNo

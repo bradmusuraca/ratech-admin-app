@@ -59,3 +59,9 @@ service-account.json
 stage_*.json
 *.zip
 .env.txt
+# extraction session scratch
+_*.txt
+_*.ps1
+_*.cjs
+_*.sh
+*.gz
