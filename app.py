@@ -3197,17 +3197,51 @@ elif page == "Create Invoices":
                         use_container_width=True)
                 with bc2:
                     if st.button("🗑", key=f"del_{o['order_key']}",
-                                 help="Remove from packing list (also deletes "
-                                      "the Sage sales order)",
+                                 help="Remove this order from the list",
+                                 disabled=(o['status'] == 'complete'),
                                  use_container_width=True):
-                        try:
-                            if o.get('sage_order_no'):
-                                queue_order_void(o['order_key'],
-                                                 o['sage_order_no'])
-                            delete_open_order(o['order_key'])
+                        st.session_state[f"confirmdel_{o['order_key']}"] = True
+                        st.rerun()
+                if st.session_state.get(f"confirmdel_{o['order_key']}"):
+                    _inflight_any = any(float(l.get('qty_packed') or 0) > 0
+                                        for l in raw_lines)
+                    st.warning("Remove this order — pick what applies:"
+                               + (" ⚠️ quantities are still queued for shipment on "
+                                  "this row!" if _inflight_any else ""))
+                    rc1, rc2, rc3 = st.columns(3)
+                    with rc1:
+                        if st.button("🚫 Never happened — cancel it",
+                                     key=f"delvoid_{o['order_key']}",
+                                     help="Voids the Sage sales order AND removes "
+                                          "the row. Use when the order should not exist.",
+                                     use_container_width=True):
+                            try:
+                                if o.get('sage_order_no'):
+                                    queue_order_void(o['order_key'],
+                                                     o['sage_order_no'])
+                                delete_open_order(o['order_key'])
+                                st.session_state[f"confirmdel_{o['order_key']}"] = False
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not delete: {e}")
+                    with rc2:
+                        if st.button("✅ Done in Sage — just remove",
+                                     key=f"delonly_{o['order_key']}",
+                                     help="Use when the invoice was already entered "
+                                          "manually in Sage. Nothing in Sage is touched.",
+                                     use_container_width=True):
+                            try:
+                                delete_open_order(o['order_key'])
+                                st.session_state[f"confirmdel_{o['order_key']}"] = False
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not remove: {e}")
+                    with rc3:
+                        if st.button("↩ Keep it",
+                                     key=f"delkeep_{o['order_key']}",
+                                     use_container_width=True):
+                            st.session_state[f"confirmdel_{o['order_key']}"] = False
                             st.rerun()
-                        except Exception as e:
-                            st.error(f"Could not delete: {e}")
                 if mark:
                     try:
                         # Ship-now model: entries are what ships in THIS round.
