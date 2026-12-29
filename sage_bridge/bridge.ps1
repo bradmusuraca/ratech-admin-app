@@ -22,8 +22,14 @@ if ([Environment]::Is64BitProcess -and (Test-Path "$env:windir\SysWOW64\WindowsP
 # start_bridge watchdog spawned a second copy because its process-name
 # check missed the AV-renamed sage_bridge_run.ps1. The mutex is the hard
 # guarantee regardless of how the duplicate gets launched.
-$script:instanceMutex = New-Object System.Threading.Mutex($false, 'RatechSageBridgeSingleInstance')
-if (-not $script:instanceMutex.WaitOne(0)) {
+# Global\ prefix: an unprefixed mutex is SESSION-LOCAL - a bridge spawned by
+# the Password-logon watchdog (session 0) and one spawned by the interactive
+# logon task would each hold a different mutex and run side by side
+# (2026-12-28: an invisible session-0 bridge owned the log for weeks).
+$script:instanceMutex = New-Object System.Threading.Mutex($false, 'Global\RatechSageBridgeSingleInstance')
+try { $script:gotMutex = $script:instanceMutex.WaitOne(0) }
+catch [System.Threading.AbandonedMutexException] { $script:gotMutex = $true }
+if (-not $script:gotMutex) {
     Write-Host "[x] another bridge instance is already running - exiting" -ForegroundColor Yellow
     exit 0
 }
@@ -472,8 +478,14 @@ function Sync-ItemDescriptions($company) {
 # Flip a packing row's status (e.g. back to 'open' when a build/invoice
 # is blocked, or 'complete' once the invoice posts).
 function Set-OrderStatus($orderKey, [string]$status) {
+    # Never downgrade: a stock hold/failed job must not turn 'partial' back
+    # into 'open' - that erases the shipped-round marker, and open rows are
+    # the ones Close-MissingOrders can wrongly complete on a SO-list hiccup
+    # (SO 57531, 2026-12-28). The filter makes the patch a no-op instead.
+    $filter = "order_key=eq.$orderKey"
+    if ($status -eq 'open') { $filter += '&status=not.in.(partial,complete)' }
     $body = @{ status = $status; updated_at = 'now()' } | ConvertTo-Json
-    Invoke-RestMethod -Uri "$SUPABASE_URL/rest/v1/open_orders`?order_key=eq.$orderKey" `
+    Invoke-RestMethod -Uri "$SUPABASE_URL/rest/v1/open_orders`?$filter" `
         -Method Patch -Headers (Headers) -Body $body -TimeoutSec 20 | Out-Null
 }
 
@@ -743,10 +755,11 @@ function Remove-SalesOrder($company, [string]$soNo) {
 # Auto-close packing rows whose SO disappeared from Sage (deleted or invoiced).
 function Close-MissingOrders($company) {
     $uri = "$SUPABASE_URL/rest/v1/open_orders`?status=in.(open,short)&sage_order_no=not.is.null&select=order_key,sage_order_no"
-    $rows = Get-Rows $uri
+    $rows = Get-RowsClean $uri
     if (-not $rows.Count) { return }
     $existing = @{}
     (Get-SoList $company) | ForEach-Object { $existing["$($_.ReferenceNumber)"] = $true }
+    if ($existing.Count -eq 0) { Write-Host "  [!] missing-order check: SO list empty - skipping (would mass-close)" -ForegroundColor Yellow; return }
     foreach ($r in $rows) {
         if (-not $existing.ContainsKey("$($r.sage_order_no)")) {
             $body = @{ status = 'complete'; updated_at = 'now()' } | ConvertTo-Json
@@ -763,9 +776,36 @@ function Close-MissingOrders($company) {
 # row stays open in the app until Sage closes the order. SmartPosting posts
 # invoices asynchronously, so this runs every sweep and converges whenever
 # posting catches up - never trust the just-saved invoice's state.
+# REST reads inside a Sage COM session can silently come back empty even
+# when the HTTP response is fine (seen 2026-12-28: 200 + full body, zero
+# parsed rows). The fetch below runs in a fresh 32-bit process so the JSON
+# parse happens in a clean domain; fall back to Get-Rows if missing.
+function Get-RowsClean($uri) {
+    $helper = Join-Path $PSScriptRoot 'fetch_rows.ps1'
+    if (Test-Path $helper) {
+        $out = [IO.Path]::GetTempFileName()
+        try {
+            & "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass `
+                -File $helper -Uri $uri -Key $SUPABASE_KEY -Out $out | Out-Null
+            $json = Get-Content $out -Raw -ErrorAction SilentlyContinue
+            if ($json -and $json.TrimStart().StartsWith('ERR:')) {
+                Write-Host "  [!] clean fetch failed: $($json.Trim().Substring(0, [Math]::Min(200, $json.Trim().Length)))" -ForegroundColor Yellow
+                return @()
+            }
+            if ($null -eq $json) { return @() }
+            $parsed = $json | ConvertFrom-Json
+            if ($null -ne $parsed -and $parsed.PSObject.Properties.Name -contains 'value' -and $parsed.PSObject.Properties.Name -contains 'Count') {
+                return @($parsed.value)
+            }
+            return @($parsed)
+        } finally { Remove-Item $out -Force -ErrorAction SilentlyContinue }
+    }
+    return Get-Rows $uri
+}
+
 function Sync-ShippedQuantities($company) {
     $uri = "$SUPABASE_URL/rest/v1/open_orders`?status=in.(open,short,partial)&sage_order_no=not.is.null&select=order_key,sage_order_no,lines,status"
-    $rows = Get-Rows $uri
+    $rows = @(Get-RowsClean $uri)
     Write-Host "  [.] shipped-sync: $($rows.Count) open row(s)" -ForegroundColor DarkGray
     if (-not $rows.Count) { return }
     $map = Get-ItemKeyMap $company
@@ -775,6 +815,7 @@ function Sync-ShippedQuantities($company) {
         if (-not $hit) { Write-Host "  [.] shipped-sync: SO $soNo not in list - skip" -ForegroundColor DarkGray; continue }
         try {
             $so = $company.Factories.SalesOrderFactory.Load($hit.Key)
+            Write-Host "  [.] shipsync: SO $soNo loaded - $($so.SalesOrderLines.Count) line(s) IsClosed=$($so.IsClosed)" -ForegroundColor DarkGray
         } catch { Write-Host "  [!] shipped-sync: SO $soNo load failed: $_" -ForegroundColor Yellow; continue }
         # per-item shipped totals off the SO lines (item can span lines - sum)
         $shippedByItem = @{}
@@ -1321,7 +1362,16 @@ while ($true) {
                 Where-Object { Test-Path $_ } | Select-Object -First 1
             if ($imp) {
                 Write-Host "  [.] launching assembly import ($([IO.Path]::GetFileName($imp)))" -ForegroundColor DarkGray
-                Start-HiddenScript $imp
+                # Imports drive the Sage GUI - if this bridge is running in
+                # session 0 (watchdog-spawned while nobody was logged on) a
+                # direct launch can't see the window. Route through the
+                # interactive import task first; fall back to a local launch.
+                $viaTask = $false
+                try {
+                    Start-ScheduledTask -TaskName 'RATECHASSEMBLYIMPORT' -ErrorAction Stop
+                    $viaTask = $true
+                } catch { }
+                if (-not $viaTask) { Start-HiddenScript $imp }
             }
         }
         if ($script:adjNeedsImport) {
