@@ -285,6 +285,22 @@ For $i = 0 To 150   ; up to ~75 s
     Sleep(500)
 Next
 
+If Not $bBackedUp And Not $bDone And $iErrors = 0 Then
+    ; The OK press produced no backup warning, no record errors, and no
+    ; completion dialog - Sage never actually started importing (dead run
+    ; seen 2026-12-28: OK pressed, nothing happened, file archived as OK,
+    ; 30 rows silently vanished). Every genuine import shows the backup
+    ; prompt within a second or two, so its absence is the reliable signal.
+    ; Exit as never-started so the wrapper returns the rows for retry -
+    ; archiving here is the silent-drop path.
+    _Log("no backup warning, no errors, no completion - import never started, reporting retry")
+    If WinExists($hTpl) Then WinClose($hTpl)
+    Sleep(500)
+    If WinExists("Select Import/Export") Then WinClose("Select Import/Export")
+    _Log("=== import run end ===")
+    Exit 2
+EndIf
+
 If $iErrors > 0 Then
     _Log("import finished with " & $iErrors & " rejected record(s)")
 ElseIf Not $bDone Then
